@@ -22,7 +22,13 @@ Pass one decoded `Rgb` image with each dimension between 1 and 1024 pixels. Supp
 
 The `Vec<String>` contains one 672-digit hexadecimal string. Decode the bytes as 42 little-endian `f64` values and compare them using scaled Euclidean distance. Smaller distances indicate closer matches.
 
-Seven Hu invariants describe each channel in HSV order followed by YCrCb order. Resizing and floating-point arithmetic can round differently across platforms. The source project found byte differences from OpenCV on all 39 initial test images.
+Seven Hu invariants describe each channel in HSV order followed by YCrCb order. The resampling and moment arithmetic follow OpenCV 5.1 with Intel IPP on AVX2. Other builds can round differently.
+
+## Matching an existing OpenCV index
+
+`hash` uses Rust floating-point operations throughout. When a normalization factor is extremely close to the midpoint between two representable numbers, the platform math library and IPP can round in opposite directions.
+
+For a byte-sensitive index, `hash_with_moments(image, callback)` lets the caller resolve these cases with the same OpenCV build that created the index. The callback gets one 512 × 512 contiguous, row-major byte plane after preprocessing and returns the seven values of `HuMoments(moments(plane))` as `Result<[f64; 7], &'static str>`. Only ambiguous channels need a callback. Errors propagate to the caller.
 
 ## Development
 

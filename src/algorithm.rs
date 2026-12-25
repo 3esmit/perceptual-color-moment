@@ -17,16 +17,20 @@ fn taps(len: usize, fixed: bool) -> Vec<([usize; 4], [f32; 4])> {
                 (base as isize + j as isize - 1).clamp(0, len as isize - 1) as usize
             });
             let x = center - base;
-            let inner = |t: f32| (1.25 * t - 2.25) * t * t + 1.0;
-            let outer = |t: f32| -0.75 * t * (1.0 - t) * (1.0 - t);
-            let mut weights = [outer(x), inner(x), inner(1.0 - x), outer(1.0 - x)];
-            if fixed {
+            let weights = if fixed {
                 // Preserve the original polynomial evaluation order near a rounding boundary.
                 let t = 1.0 + x;
-                weights[0] = ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0;
-                weights[3] = 1.0 - weights[0] - weights[1] - weights[2];
-                weights = weights.map(|v| (v * 2048.0).round_ties_even() / 2048.0);
-            }
+                let inner = |t: f32| (1.25 * t - 2.25) * t * t + 1.0;
+                let a = ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0;
+                let b = inner(x);
+                let c = inner(1.0 - x);
+                [a, b, c, 1.0 - a - b - c].map(|v| (v * 2048.0).round_ties_even() / 2048.0)
+            } else {
+                let x = f64::from(x);
+                let inner = |t: f64| (1.25 * t - 2.25) * t * t + 1.0;
+                let outer = |t: f64| -0.75 * t * (1.0 - t) * (1.0 - t);
+                [outer(x), inner(x), inner(1.0 - x), outer(1.0 - x)].map(|v| v as f32)
+            };
             (indices, weights)
         })
         .collect()
@@ -38,36 +42,58 @@ fn resize(image: &Rgb<'_>) -> Vec<u8> {
     }
     let fixed = image.width < 4 || image.height < 4;
     let xs = taps(image.width, fixed);
+    let edge = |[a, b, c, d]: [usize; 4]| a == b || c == d;
     let rgb = image.pixels.as_chunks::<3>().0;
     // Each output row uses at most four consecutive input rows. Keep them
     // in a ring so overlapping neighborhoods reuse the horizontal sums.
     let mut rows = vec![[0.0f32; STRIDE]; 4];
-    let mut cached = [usize::MAX; 4];
+    let mut outer_rows = vec![[0.0f32; STRIDE]; 4];
+    let mut cached = [(usize::MAX, false); 4];
     let mut pixels = vec![0; N * STRIDE];
     for (dst, (ys, weights)) in pixels
         .chunks_exact_mut(STRIDE)
         .zip(taps(image.height, fixed))
     {
+        let y_edge = edge(ys);
         for y in ys {
             let slot = y % 4;
-            if cached[slot] == y {
+            if cached[slot] == (y, y_edge) {
                 continue;
             }
             let start = y * image.width;
             let src = &rgb[start..start + image.width];
-            for (p, &(indices, [wa, wb, wc, wd])) in rows[slot].chunks_exact_mut(3).zip(&xs) {
+            for ((p, outer), &(indices, [wa, wb, wc, wd])) in rows[slot]
+                .chunks_exact_mut(3)
+                .zip(outer_rows[slot].chunks_exact_mut(3))
+                .zip(&xs)
+            {
                 let [a, b, c, d] = indices.map(|x| src[x]);
                 for i in 0..3 {
-                    p[i] =
-                        a[i] as f32 * wa + b[i] as f32 * wb + c[i] as f32 * wc + d[i] as f32 * wd;
+                    p[i] = if y_edge || edge(indices) {
+                        // The edge kernel changes the order of the first
+                        // two products on the outer rows of the 4x4 patch.
+                        let combine = |pair| wd.mul_add(d[i] as f32, wc.mul_add(c[i] as f32, pair));
+                        outer[i] = combine(wb.mul_add(b[i] as f32, wa * a[i] as f32));
+                        combine(wa.mul_add(a[i] as f32, wb * b[i] as f32))
+                    } else {
+                        wb.mul_add(b[i] as f32, wc * c[i] as f32)
+                            + wa.mul_add(a[i] as f32, wd * d[i] as f32)
+                    };
                 }
             }
-            cached[slot] = y;
+            cached[slot] = (y, y_edge);
         }
         let [a, b, c, d] = ys.map(|y| &rows[y % 4]);
+        let [first, last] = [ys[0], ys[3]].map(|y| &outer_rows[y % 4]);
         let [wa, wb, wc, wd] = weights;
         for i in 0..STRIDE {
-            let value = a[i] * wa + b[i] * wb + c[i] * wc + d[i] * wd;
+            let value = if fixed {
+                a[i] * wa + (b[i] * wb + (c[i] * wc + d[i] * wd))
+            } else if y_edge || edge(xs[i / 3].0) {
+                (first[i] * wa + c[i] * wc) + (b[i] * wb + last[i] * wd)
+            } else {
+                wa.mul_add(a[i], b[i] * wb) + wc.mul_add(c[i], d[i] * wd)
+            };
             dst[i] = round_byte(value);
         }
     }
@@ -120,16 +146,35 @@ fn channels(rgb: &[u8], reciprocal: &[[i32; 2]; 256]) -> [u64; 6] {
     [hue, s, v, y, cr, cb].map(|n| n.clamp(0, 255) as u64)
 }
 
-// Raw moments through degree three fit in u64 and are exactly representable
-// as doubles at 512 x 512.
-fn moments(pixels: &[u8]) -> [[u64; 10]; 6] {
-    let reciprocal = std::array::from_fn(|i| {
+fn reciprocals() -> [[i32; 2]; 256] {
+    std::array::from_fn(|i| {
         if i == 0 {
             [0, 0]
         } else {
             [255.0, 30.0].map(|v| (v * 4096.0 / i as f64).round_ties_even() as i32)
         }
-    });
+    })
+}
+
+// Only materialize a channel when its normalization needs a reference.
+fn plane(pixels: &[u8], index: usize) -> Vec<u8> {
+    let reciprocal = reciprocals();
+    let mut data = Vec::with_capacity(N * N);
+    let mut line = [0; STRIDE];
+    for y in 0..N {
+        blur_row(pixels, y, &mut line);
+        data.extend(
+            line.chunks_exact(3)
+                .map(|p| channels(p, &reciprocal)[index] as u8),
+        );
+    }
+    data
+}
+
+// Raw moments through degree three fit in u64 and are exactly representable
+// as doubles at 512 x 512.
+fn moments(pixels: &[u8]) -> [[u64; 10]; 6] {
+    let reciprocal = reciprocals();
     let mut totals = [[0; 10]; 6];
     let mut line = [0; STRIDE];
     for y in 0..N {
@@ -168,49 +213,85 @@ fn moments(pixels: &[u8]) -> [[u64; 10]; 6] {
     totals
 }
 
-fn hu(raw: [u64; 10]) -> [f64; 7] {
-    let [m00, m10, m01, m20, m11, m02, m30, m21, m12, m03] = raw.map(|n| n as f64);
-    if m00 == 0.0 {
-        return [0.0; 7];
+// The accelerated OpenCV power function and libm can round to opposite
+// sides of a midpoint. Estimate the error in units of the last place by
+// substituting the two rounded factors back into s*m^2=1 and t^2*m^5=1.
+// Keep 0.006 ULP on either side of the midpoint for the reference.
+fn ambiguous(mass: f64, second: f64, third: f64) -> bool {
+    const LIMIT: f64 = 0.494;
+    let square = mass * mass; // exact for this image size
+    let second_residual = (-second).mul_add(square, 1.0);
+    if second_residual.abs() >= LIMIT * (second.next_up() - second) * square {
+        return true;
     }
+    // Account for rounding in both products before subtracting from one.
+    let t = third * square;
+    let tail = third.mul_add(square, -t);
+    let t2 = t * t;
+    let tail2 = t.mul_add(t, -t2) + 2.0 * t * tail;
+    let third_residual = (-t2).mul_add(mass, 1.0) - mass * tail2;
+    third_residual.abs() >= 2.0 * LIMIT * (third.next_up() - third) / third
+}
+
+fn hu(raw: [u64; 10], second: f64, third: f64) -> [f64; 7] {
+    let [m00, m10, m01, m20, m11, m02, m30, m21, m12, m03] = raw.map(|n| n as f64);
     let inv = 1.0 / m00;
     let (x, y) = (m10 * inv, m01 * inv);
-    let (u, v, w) = (m20 - m10 * x, m11 - m10 * y, m02 - m01 * y);
-    let second = inv * inv;
-    let third = second * inv.sqrt();
-    let [n20, n11, n02] = [u, v, w].map(|n| n * second);
+    // OpenCV's accelerated moments use fused products. Keep the two
+    // equivalent forms of the mixed term separate: the rounded centers
+    // make them differ, especially on nearly symmetric images.
+    let xy = (-x).mul_add(m01, m11);
+    let yx = (-y).mul_add(m10, m11);
+    let [n20, n11, n02] = [(-x).mul_add(m10, m20), xy, (-y).mul_add(m01, m02)].map(|n| n * second);
     let [n30, n21, n12, n03] = [
-        m30 - x * (3.0 * u + x * m10),
-        m21 - x * (2.0 * v + x * m01) - y * u,
-        m12 - y * (2.0 * v + y * m10) - x * w,
-        m03 - y * (3.0 * w + y * m01),
+        (-x).mul_add((-2.0 * x).mul_add(m10, 3.0 * m20), m30),
+        (-2.0 * x).mul_add(xy, -y.mul_add(m20, -m21)),
+        (-2.0 * y).mul_add(yx, -x.mul_add(m02, -m12)),
+        (-y).mul_add((-2.0 * y).mul_add(m01, 3.0 * m02), m03),
     ]
     .map(|n| n * third);
     let (a, b) = (n30 + n12, n21 + n03);
     let (c, d) = (n30 - 3.0 * n12, 3.0 * n21 - n03);
-    let (p, q) = (a * (a * a - 3.0 * b * b), b * (3.0 * a * a - b * b));
+    let (aa, bb) = (a * a, b * b);
+    let (p, q) = (a * (aa - 3.0 * bb), b * (3.0 * aa - bb));
     let diff = n20 - n02;
     [
         n20 + n02,
         diff * diff + 4.0 * n11 * n11,
         c * c + d * d,
-        a * a + b * b,
+        aa + bb,
         c * p + d * q,
-        diff * (a * a - b * b) + 4.0 * n11 * a * b,
+        diff * (aa - bb) + 4.0 * n11 * a * b,
         d * p - c * q,
     ]
 }
 
-/// Encode 42 little-endian doubles in HSV, YCrCb order for the worker.
-/// Compare by scaled L2 distance. OpenCV's optimized resize and moment
-/// implementations can round differently across platforms.
-pub fn hash(image: &Rgb<'_>) -> Vec<String> {
-    let bytes: Vec<u8> = moments(&resize(image))
-        .into_iter()
-        .flat_map(hu)
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    vec![hex(&bytes)]
+type Reference<'a> = dyn FnMut(&[u8]) -> Result<[f64; 7], &'static str> + 'a;
+
+/// Encode 42 little-endian doubles in HSV, YCrCb order.
+pub fn hash(
+    image: &Rgb<'_>,
+    mut reference: Option<&mut Reference<'_>>,
+) -> Result<Vec<String>, &'static str> {
+    let pixels = resize(image);
+    let mut bytes = Vec::with_capacity(42 * 8);
+    for (index, raw) in moments(&pixels).into_iter().enumerate() {
+        let mass = raw[0] as f64;
+        let values = if mass == 0.0 {
+            [0.0; 7]
+        } else {
+            let second = 1.0 / (mass * mass);
+            let third = mass.powf(-2.5);
+            match reference.as_mut() {
+                Some(callback) if ambiguous(mass, second, third) => {
+                    callback(&plane(&pixels, index))?
+                }
+                _ => hu(raw, second, third),
+            }
+        };
+        bytes.extend(values.into_iter().flat_map(f64::to_le_bytes));
+    }
+    Ok(vec![hex(&bytes)])
 }
 
 #[test]
@@ -224,8 +305,15 @@ fn cubic_rounding_matches_ties_even_at_byte_boundaries() {
 }
 
 #[test]
-fn cubic_rows_match_direct_sampling() {
-    for (width, height) in [(2, 7), (9, 513)] {
+fn cubic_rows_match_opencv() {
+    // Weighted sums of all RGB bytes from OpenCV 5.1 INTER_CUBIC, covering
+    // the narrow-image fallback, replicated borders and interior pixels.
+    for (width, height, expected) in [
+        (2, 7, 43_568_191_591_835),
+        (9, 513, 39_466_798_389_827),
+        (5, 8, 39_071_022_007_987),
+        (300, 541, 39_426_786_908_241),
+    ] {
         let pixels: Vec<u8> = (0..width * height * 3)
             .map(|i| (37 * i + 13) as u8)
             .collect();
@@ -234,27 +322,12 @@ fn cubic_rows_match_direct_sampling() {
             height,
             pixels: &pixels,
         });
-        let xs = taps(width, width < 4);
-        for (y, (rows, wy)) in taps(height, width < 4).into_iter().enumerate() {
-            for x in [0, 1, 129, 256, N - 1] {
-                let (cols, wx) = xs[x];
-                for c in 0..3 {
-                    let mut value = 0.0;
-                    for j in 0..4 {
-                        let mut row = 0.0;
-                        for i in 0..4 {
-                            let k = 3 * (rows[j] * width + cols[i]) + c;
-                            row += pixels[k] as f32 * wx[i];
-                        }
-                        value += row * wy[j];
-                    }
-                    assert_eq!(
-                        resized[y * STRIDE + x * 3 + c],
-                        value.round_ties_even() as u8
-                    );
-                }
-            }
-        }
+        let sum = resized
+            .into_iter()
+            .zip(1u64..)
+            .map(|(p, i)| u64::from(p) * i)
+            .sum::<u64>();
+        assert_eq!(sum, expected, "{width}×{height}");
     }
 }
 
@@ -292,36 +365,68 @@ fn corner_impulse_matches_direct_moments() {
 #[test]
 fn matches_opencv_color_moments() {
     let pixels: Vec<u8> = (0..24 * 32 * 3).map(|i| (37 * i + 13) as u8).collect();
-    let result = hash(&Rgb {
+    let frame = Rgb {
         width: 24,
         height: 32,
         pixels: &pixels,
-    });
-    assert_eq!(result.len(), 1);
-    assert_eq!(result[0].len(), 42 * 16);
-    // OpenCV 5.1 ColorMomentHash, all seven hue invariants and the
-    // first invariant of each remaining channel.
-    for (i, expected) in [
-        (0, 0.0016170304268853506),
-        (1, 1.4432705089565534e-12),
-        (2, 3.7652613916077673e-13),
-        (3, 3.507000076068174e-14),
-        (4, 1.9321401203809004e-27),
-        (5, 4.032826032385617e-20),
-        (6, 3.536587200914799e-27),
-        (7, 0.0011771505472552247),
-        (14, 0.0009400147800729928),
-        (21, 0.0013069057178254277),
-        (28, 0.0013028944130170825),
-        (35, 0.0013022859628352033),
-    ] {
-        let start = i * 16;
-        let bits = u64::from_str_radix(&result[0][start..start + 16], 16).unwrap();
-        let actual = f64::from_bits(bits.swap_bytes());
-        assert!(
-            (actual / expected - 1.0).abs() < 1e-9,
-            "invariant {i}: {actual}"
+    };
+    // OpenCV 5.1 ColorMomentHash, seven little-endian doubles per channel.
+    let expected = concat!(
+        "7afe3433517e5a3fca5e539be963793d88d1df54e47e5a3d56fc4aa8",
+        "1ebe233dd54379a28e22633aa4645b013ccee73b5ad9cf292883713a",
+        "6c6696c65349533f924eac06c8a9d73df5d6c075f007173dde4d185d",
+        "7478f13c00b3bdee4a1afdb9f96652f4356fdabb34a5a8c2c15e003a",
+        "ea5b7c5e6acd4e3f48bba6725b5a6d3d4691e5e766ea2b3df53278ae",
+        "0f3cf33ca096959574d0103a94acdf71419aafbb8ee81e96588504ba",
+        "defb49548f69553ff26dccf3f7c4a93d7ae73ddb7186573dbbc37af4",
+        "9757223dbef7bdd7bb28703a20a02f82eb4b00bc3087989af2f052ba",
+        "561b3839bc58553ff87a367acf32d33deee85b3b81cd163d98b575d3",
+        "7b5ee73cbb5f486454dbe4b98b20a45eec2cce3b212830fd6570f539",
+        "cce9b4e72e56553f18085d3ece14dd3db4159fdf7085533d16fd4ae5",
+        "4cf11c3d21fea9d8e368403af8f1ac9a26aa0ebc13f29dcf801a653a",
+    );
+    assert_eq!(crate::hash(&frame).unwrap(), [expected]);
+    assert_eq!(
+        crate::hash_with_moments(&frame, |_| Err("unexpected reference call")).unwrap(),
+        [expected]
+    );
+}
+
+#[test]
+fn ambiguous_normalization_delegates_only_affected_channels() {
+    let white = Rgb {
+        width: 1,
+        height: 1,
+        pixels: &[255; 3],
+    };
+    let mut calls = 0;
+    let result = crate::hash_with_moments(&white, |plane| {
+        // Only the value and luminance planes have this mass.
+        assert_eq!(plane.len(), N * N);
+        assert!(plane.iter().all(|&p| p == 255));
+        calls += 1;
+        Ok([
+            f64::from_bits(0x3f456abababababa),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -0.0,
+        ])
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    for channel in [2, 3] {
+        let start = channel * 7 * 16;
+        assert_eq!(&result[0][start..start + 16], "bababababa6a453f");
+        assert_eq!(
+            &result[0][start + 6 * 16..start + 7 * 16],
+            "0000000000000080"
         );
     }
-    assert_eq!(hu([0; 10]), [0.0; 7]);
+    assert_eq!(
+        crate::hash_with_moments(&white, |_| Err("reference failed")),
+        Err("reference failed")
+    );
 }
