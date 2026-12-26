@@ -1,118 +1,23 @@
 //! OpenCV ColorMomentHash, following opencv_contrib/modules/img_hash/src/color_moment_hash.cpp.
 //! Measure the spatial distribution of each HSV and YCrCb channel using Hu's seven invariants.
-use crate::Rgb;
+#[cfg(test)]
+use crate::resize::{resize, round_byte};
+use crate::{normalization::scales, resize::resize_rows, Rgb};
 use perceptual_core::pixels::hex;
 
 const N: usize = 512;
 const STRIDE: usize = 3 * N;
-
-// INTER_CUBIC samples pixel centers with a = -0.75 and replicated edges.
-// The small-image fallback uses 11-bit fixed-point coefficients.
-fn taps(len: usize, fixed: bool) -> Vec<([usize; 4], [f32; 4])> {
-    (0..N)
-        .map(|i| {
-            let center = (i as f32 + 0.5) * len as f32 / N as f32 - 0.5;
-            let base = center.floor();
-            let indices = std::array::from_fn(|j| {
-                (base as isize + j as isize - 1).clamp(0, len as isize - 1) as usize
-            });
-            let x = center - base;
-            let weights = if fixed {
-                // Preserve the original polynomial evaluation order near a rounding boundary.
-                let t = 1.0 + x;
-                let inner = |t: f32| (1.25 * t - 2.25) * t * t + 1.0;
-                let a = ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0;
-                let b = inner(x);
-                let c = inner(1.0 - x);
-                [a, b, c, 1.0 - a - b - c].map(|v| (v * 2048.0).round_ties_even() / 2048.0)
-            } else {
-                let x = f64::from(x);
-                let inner = |t: f64| (1.25 * t - 2.25) * t * t + 1.0;
-                let outer = |t: f64| -0.75 * t * (1.0 - t) * (1.0 - t);
-                [outer(x), inner(x), inner(1.0 - x), outer(1.0 - x)].map(|v| v as f32)
-            };
-            (indices, weights)
-        })
-        .collect()
-}
-
-fn resize(image: &Rgb<'_>) -> Vec<u8> {
-    if image.width == N && image.height == N {
-        return image.pixels.to_vec();
-    }
-    let fixed = image.width < 4 || image.height < 4;
-    let xs = taps(image.width, fixed);
-    let edge = |[a, b, c, d]: [usize; 4]| a == b || c == d;
-    let rgb = image.pixels.as_chunks::<3>().0;
-    // Each output row uses at most four consecutive input rows. Keep them
-    // in a ring so overlapping neighborhoods reuse the horizontal sums.
-    let mut rows = vec![[0.0f32; STRIDE]; 4];
-    let mut outer_rows = vec![[0.0f32; STRIDE]; 4];
-    let mut cached = [(usize::MAX, false); 4];
-    let mut pixels = vec![0; N * STRIDE];
-    for (dst, (ys, weights)) in pixels
-        .chunks_exact_mut(STRIDE)
-        .zip(taps(image.height, fixed))
-    {
-        let y_edge = edge(ys);
-        for y in ys {
-            let slot = y % 4;
-            if cached[slot] == (y, y_edge) {
-                continue;
-            }
-            let start = y * image.width;
-            let src = &rgb[start..start + image.width];
-            for ((p, outer), &(indices, [wa, wb, wc, wd])) in rows[slot]
-                .chunks_exact_mut(3)
-                .zip(outer_rows[slot].chunks_exact_mut(3))
-                .zip(&xs)
-            {
-                let [a, b, c, d] = indices.map(|x| src[x]);
-                for i in 0..3 {
-                    p[i] = if y_edge || edge(indices) {
-                        // The edge kernel changes the order of the first
-                        // two products on the outer rows of the 4x4 patch.
-                        let combine = |pair| wd.mul_add(d[i] as f32, wc.mul_add(c[i] as f32, pair));
-                        outer[i] = combine(wb.mul_add(b[i] as f32, wa * a[i] as f32));
-                        combine(wa.mul_add(a[i] as f32, wb * b[i] as f32))
-                    } else {
-                        wb.mul_add(b[i] as f32, wc * c[i] as f32)
-                            + wa.mul_add(a[i] as f32, wd * d[i] as f32)
-                    };
-                }
-            }
-            cached[slot] = (y, y_edge);
-        }
-        let [a, b, c, d] = ys.map(|y| &rows[y % 4]);
-        let [first, last] = [ys[0], ys[3]].map(|y| &outer_rows[y % 4]);
-        let [wa, wb, wc, wd] = weights;
-        for i in 0..STRIDE {
-            let value = if fixed {
-                a[i] * wa + (b[i] * wb + (c[i] * wc + d[i] * wd))
-            } else if y_edge || edge(xs[i / 3].0) {
-                (first[i] * wa + c[i] * wc) + (b[i] * wb + last[i] * wd)
-            } else {
-                wa.mul_add(a[i], b[i] * wb) + wc.mul_add(c[i], d[i] * wd)
-            };
-            dst[i] = round_byte(value);
-        }
-    }
-    pixels
-}
-
-// Near 1.5 * 2^23, consecutive f32 values differ by one. Adding this
-// offset rounds the bounded cubic samples to nearest even in one operation.
-fn round_byte(value: f32) -> u8 {
-    const OFFSET: f32 = 12582912.0;
-    ((value + OFFSET) - OFFSET) as u8
-}
 
 // Gaussian kernel [1, 2, 1] in both directions, with BORDER_REFLECT_101.
 fn blur_row(pixels: &[u8], y: usize, dst: &mut [u8; STRIDE]) {
     let rows = pixels.as_chunks::<STRIDE>().0;
     let top = &rows[y.abs_diff(1)];
     let middle = &rows[y];
-    let bottom = &rows[if y + 1 == N { N - 2 } else { y + 1 }];
+    let bottom = &rows[if y + 1 == rows.len() {
+        rows.len() - 2
+    } else {
+        y + 1
+    }];
     let mut sums = [0u16; STRIDE + 6];
     for i in 0..STRIDE {
         sums[i + 3] = top[i] as u16 + 2 * middle[i] as u16 + bottom[i] as u16;
@@ -126,26 +31,6 @@ fn blur_row(pixels: &[u8], y: usize, dst: &mut [u8; STRIDE]) {
 
 // OpenCV uses a 12-bit reciprocal table for HSV and 14 fractional bits
 // for BT.601 YCrCb. Chroma is calculated from the rounded luminance.
-fn channels(rgb: &[u8], reciprocal: &[[i32; 2]; 256]) -> [u64; 6] {
-    let [r, g, b] = [rgb[0], rgb[1], rgb[2]].map(i32::from);
-    let v = r.max(g).max(b);
-    let delta = v - r.min(g).min(b);
-    let s = (delta * reciprocal[v as usize][0] + 2048) >> 12;
-    let sector = if v == r {
-        g - b
-    } else if v == g {
-        b - r + 2 * delta
-    } else {
-        r - g + 4 * delta
-    };
-    let h = (sector * reciprocal[delta as usize][1] + 2048) >> 12;
-    let hue = if h < 0 { h + 180 } else { h };
-    let y = (4899 * r + 9617 * g + 1868 * b + 8192) >> 14;
-    let cr = 128 + (((r - y) * 11682 + 8192) >> 14);
-    let cb = 128 + (((b - y) * 9241 + 8192) >> 14);
-    [hue, s, v, y, cr, cb].map(|n| n.clamp(0, 255) as u64)
-}
-
 fn reciprocals() -> [[i32; 2]; 256] {
     std::array::from_fn(|i| {
         if i == 0 {
@@ -156,81 +41,115 @@ fn reciprocals() -> [[i32; 2]; 256] {
     })
 }
 
-// Only materialize a channel when its normalization needs a reference.
-fn plane(pixels: &[u8], index: usize) -> Vec<u8> {
-    let reciprocal = reciprocals();
-    let mut data = Vec::with_capacity(N * N);
-    let mut line = [0; STRIDE];
-    for y in 0..N {
-        blur_row(pixels, y, &mut line);
-        data.extend(
-            line.chunks_exact(3)
-                .map(|p| channels(p, &reciprocal)[index] as u8),
-        );
+// Separate channel arithmetic from table lookups. LLVM can vectorize the
+// first loop over the complete row, including the BT.601 coefficients.
+fn make_planes(line: &[u8; STRIDE], out: &mut [[u8; N]; 6], lut: &[[i32; 2]; 256]) {
+    let [hue, sat, val, lum, cr, cb] = out;
+    let mut delta = [0; N];
+    let mut sect = [0; N];
+    for i in 0..N {
+        let [r, g, b] = [line[3 * i], line[3 * i + 1], line[3 * i + 2]].map(i32::from);
+        let v = r.max(g).max(b);
+        let d = v - r.min(g).min(b);
+        val[i] = v as u8;
+        delta[i] = d as u8;
+        sect[i] = if v == r {
+            g - b
+        } else if v == g {
+            b - r + 2 * d
+        } else {
+            r - g + 4 * d
+        };
+        let y = (4899 * r + 9617 * g + 1868 * b + 8192) >> 14;
+        lum[i] = y as u8;
+        cr[i] = (128 + (((r - y) * 11682 + 8192) >> 14)).clamp(0, 255) as u8;
+        cb[i] = (128 + (((b - y) * 9241 + 8192) >> 14)).clamp(0, 255) as u8;
     }
-    data
+    for i in 0..N {
+        let s = ((delta[i] as i32) * lut[val[i] as usize][0] + 2048) >> 12;
+        let h = (sect[i] * lut[delta[i] as usize][1] + 2048) >> 12;
+        hue[i] = (h + ((h >> 31) & 180)) as u8;
+        sat[i] = s as u8;
+    }
 }
 
-// Raw moments through degree three fit in u64 and are exactly representable
-// as doubles at 512 x 512.
-fn moments(pixels: &[u8]) -> [[u64; 10]; 6] {
+// Each lane sees 64 pixels spaced eight columns apart. Accumulate
+// binomial moments per lane in 32 bits, then translate to image coordinates.
+fn line_moments(line: &[u8; N]) -> [u64; 4] {
+    let mut acc = [[0u32; 8]; 4];
+    for p in line.as_chunks::<8>().0.iter().rev() {
+        for (i, &pixel) in p.iter().enumerate() {
+            acc[3][i] += acc[2][i];
+            acc[2][i] += acc[1][i];
+            acc[1][i] += acc[0][i];
+            acc[0][i] += u32::from(pixel);
+        }
+    }
+    let mut out = [0; 4];
+    for i in 0..8 {
+        let [a, b, c, d] = acc.map(|lane| lane[i] as u64);
+        let x = i as u64;
+        let d = 512 * (6 * d + 6 * c + b);
+        let c = 64 * (2 * c + b);
+        let b = 8 * b;
+        out[0] += a;
+        out[1] += b + x * a;
+        out[2] += c + x * (2 * b + x * a);
+        out[3] += d + x * (3 * c + x * (3 * b + x * a));
+    }
+    out
+}
+
+// Sum raw integer moments before normalizing so the split cannot change
+// floating-point rounding. The caller handles the lower half of the image.
+fn moments(image: &Rgb<'_>) -> [[u64; 10]; 6] {
+    static PARALLEL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::thread::available_parallelism().is_ok_and(|n| n.get() >= 2)
+    });
+    if !*PARALLEL {
+        return partial(image, 0..N);
+    }
+    std::thread::scope(|scope| {
+        let Ok(worker) =
+            std::thread::Builder::new().spawn_scoped(scope, || partial(image, 0..N / 2))
+        else {
+            // A host may disable thread creation or limit the number of workers.
+            return partial(image, 0..N);
+        };
+        let mut bottom = partial(image, N / 2..N);
+        let top = worker.join().expect("moment worker panicked");
+        for (a, b) in bottom.as_flattened_mut().iter_mut().zip(top.as_flattened()) {
+            *a += b;
+        }
+        bottom
+    })
+}
+
+fn partial(image: &Rgb<'_>, rows: std::ops::Range<usize>) -> [[u64; 10]; 6] {
+    // Include one adjacent row on each side of the split for Gaussian blur.
+    let start = rows.start.saturating_sub(1);
+    let pixels = resize_rows(image, start..(rows.end + 1).min(N));
     let reciprocal = reciprocals();
     let mut totals = [[0; 10]; 6];
     let mut line = [0; STRIDE];
-    for y in 0..N {
-        blur_row(pixels, y, &mut line);
-        // Repeated sums from right to left weight each sample by the
-        // binomial coefficients C(x, k). Convert to powers once per row.
-        let mut row = [[0; 4]; 6];
-        for p in line.chunks_exact(3).rev() {
-            for ([a, b, c, d], value) in row.iter_mut().zip(channels(p, &reciprocal)) {
-                *d += *c;
-                *c += *b;
-                *b += *a;
-                *a += value;
-            }
-        }
+    let mut six = [[0u8; N]; 6];
+    for y in rows {
+        blur_row(&pixels, y - start, &mut line);
+        make_planes(&line, &mut six, &reciprocal);
         let y = y as u64;
-        for (total, [a, b, c, d]) in totals.iter_mut().zip(row) {
-            let d = 6 * d + 6 * c + b;
-            let c = 2 * c + b;
-            for (m, t) in total.iter_mut().zip([
-                a,
-                b,
-                y * a,
-                c,
-                y * b,
-                y * y * a,
-                d,
-                y * c,
-                y * y * b,
-                y * y * y * a,
-            ]) {
+        for (total, plane) in totals.iter_mut().zip(&six) {
+            let [a, b, c, d] = line_moments(plane);
+            let yy = y * y;
+            for (m, t) in
+                total
+                    .iter_mut()
+                    .zip([a, b, y * a, c, y * b, yy * a, d, y * c, yy * b, yy * y * a])
+            {
                 *m += t;
             }
         }
     }
     totals
-}
-
-// The accelerated OpenCV power function and libm can round to opposite
-// sides of a midpoint. Estimate the error in units of the last place by
-// substituting the two rounded factors back into s*m^2=1 and t^2*m^5=1.
-// Keep 0.006 ULP on either side of the midpoint for the reference.
-fn ambiguous(mass: f64, second: f64, third: f64) -> bool {
-    const LIMIT: f64 = 0.494;
-    let square = mass * mass; // exact for this image size
-    let second_residual = (-second).mul_add(square, 1.0);
-    if second_residual.abs() >= LIMIT * (second.next_up() - second) * square {
-        return true;
-    }
-    // Account for rounding in both products before subtracting from one.
-    let t = third * square;
-    let tail = third.mul_add(square, -t);
-    let t2 = t * t;
-    let tail2 = t.mul_add(t, -t2) + 2.0 * t * tail;
-    let third_residual = (-t2).mul_add(mass, 1.0) - mass * tail2;
-    third_residual.abs() >= 2.0 * LIMIT * (third.next_up() - third) / third
 }
 
 fn hu(raw: [u64; 10], second: f64, third: f64) -> [f64; 7] {
@@ -266,32 +185,19 @@ fn hu(raw: [u64; 10], second: f64, third: f64) -> [f64; 7] {
     ]
 }
 
-type Reference<'a> = dyn FnMut(&[u8]) -> Result<[f64; 7], &'static str> + 'a;
-
 /// Encode 42 little-endian doubles in HSV, YCrCb order.
-pub fn hash(
-    image: &Rgb<'_>,
-    mut reference: Option<&mut Reference<'_>>,
-) -> Result<Vec<String>, &'static str> {
-    let pixels = resize(image);
+pub fn hash(image: &Rgb<'_>) -> Vec<String> {
     let mut bytes = Vec::with_capacity(42 * 8);
-    for (index, raw) in moments(&pixels).into_iter().enumerate() {
-        let mass = raw[0] as f64;
-        let values = if mass == 0.0 {
+    for raw in moments(image) {
+        let (second, third) = scales(raw[0] as f64);
+        let values = if raw[0] == 0 {
             [0.0; 7]
         } else {
-            let second = 1.0 / (mass * mass);
-            let third = mass.powf(-2.5);
-            match reference.as_mut() {
-                Some(callback) if ambiguous(mass, second, third) => {
-                    callback(&plane(&pixels, index))?
-                }
-                _ => hu(raw, second, third),
-            }
+            hu(raw, second, third)
         };
         bytes.extend(values.into_iter().flat_map(f64::to_le_bytes));
     }
-    Ok(vec![hex(&bytes)])
+    vec![hex(&bytes)]
 }
 
 #[test]
@@ -332,6 +238,20 @@ fn cubic_rows_match_opencv() {
 }
 
 #[test]
+fn split_preserves_blur_and_global_coordinates() {
+    // A sharp transition at the split requires a neighbor from the other half.
+    let mut pixels = vec![0; N * STRIDE];
+    pixels[N / 2 * STRIDE..].fill(255);
+    pixels[N / 2 * STRIDE + 1] = 0;
+    let frame = Rgb {
+        width: N,
+        height: N,
+        pixels: &pixels,
+    };
+    assert_eq!(moments(&frame), partial(&frame, 0..N));
+}
+
+#[test]
 fn corner_impulse_matches_direct_moments() {
     let mut pixels = vec![0; N * STRIDE];
     pixels[N * STRIDE - 1] = 255;
@@ -359,7 +279,14 @@ fn corner_impulse_matches_direct_moments() {
             *sum += term * v;
         }
     }
-    assert_eq!(moments(&pixels)[2], expected);
+    assert_eq!(
+        moments(&Rgb {
+            width: N,
+            height: N,
+            pixels: &pixels
+        })[2],
+        expected
+    );
 }
 
 #[test]
@@ -386,37 +313,16 @@ fn matches_opencv_color_moments() {
         "4cf11c3d21fea9d8e368403af8f1ac9a26aa0ebc13f29dcf801a653a",
     );
     assert_eq!(crate::hash(&frame).unwrap(), [expected]);
-    assert_eq!(
-        crate::hash_with_moments(&frame, |_| Err("unexpected reference call")).unwrap(),
-        [expected]
-    );
 }
 
 #[test]
-fn ambiguous_normalization_delegates_only_affected_channels() {
+fn white_plane_preserves_rounding_and_signed_zero() {
     let white = Rgb {
         width: 1,
         height: 1,
         pixels: &[255; 3],
     };
-    let mut calls = 0;
-    let result = crate::hash_with_moments(&white, |plane| {
-        // Only the value and luminance planes have this mass.
-        assert_eq!(plane.len(), N * N);
-        assert!(plane.iter().all(|&p| p == 255));
-        calls += 1;
-        Ok([
-            f64::from_bits(0x3f456abababababa),
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            -0.0,
-        ])
-    })
-    .unwrap();
-    assert_eq!(calls, 2);
+    let result = crate::hash(&white).unwrap();
     for channel in [2, 3] {
         let start = channel * 7 * 16;
         assert_eq!(&result[0][start..start + 16], "bababababa6a453f");
@@ -425,8 +331,4 @@ fn ambiguous_normalization_delegates_only_affected_channels() {
             "0000000000000080"
         );
     }
-    assert_eq!(
-        crate::hash_with_moments(&white, |_| Err("reference failed")),
-        Err("reference failed")
-    );
 }
