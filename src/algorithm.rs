@@ -9,6 +9,7 @@ const N: usize = 512;
 const STRIDE: usize = 3 * N;
 
 // Gaussian kernel [1, 2, 1] in both directions, with BORDER_REFLECT_101.
+#[inline(always)]
 fn blur_row(pixels: &[u8], y: usize, dst: &mut [u8; STRIDE]) {
     let rows = pixels.as_chunks::<STRIDE>().0;
     let top = &rows[y.abs_diff(1)];
@@ -29,21 +30,24 @@ fn blur_row(pixels: &[u8], y: usize, dst: &mut [u8; STRIDE]) {
     }
 }
 
-// OpenCV uses a 12-bit reciprocal table for HSV and 14 fractional bits
-// for BT.601 YCrCb. Chroma is calculated from the rounded luminance.
-fn reciprocals() -> [[i32; 2]; 256] {
-    std::array::from_fn(|i| {
-        if i == 0 {
-            [0, 0]
-        } else {
-            [255.0, 30.0].map(|v| (v * 4096.0 / i as f64).round_ties_even() as i32)
-        }
-    })
-}
+// OpenCV's 12-bit HSV reciprocals. Neither numerator divided by an
+// integer in 1..=255 can land on a half integer: both are multiples
+// of 4096. Integer rounding therefore agrees with round-to-nearest-even.
+const RECIPROCALS: [[i32; 2]; 256] = {
+    let mut table = [[0; 2]; 256];
+    let mut i = 1;
+    while i < 256 {
+        let n = i as i32;
+        table[i] = [(255 * 4096 + n / 2) / n, (30 * 4096 + n / 2) / n];
+        i += 1;
+    }
+    table
+};
 
 // Separate channel arithmetic from table lookups. LLVM can vectorize the
 // first loop over the complete row, including the BT.601 coefficients.
-fn make_planes(line: &[u8; STRIDE], out: &mut [[u8; N]; 6], lut: &[[i32; 2]; 256]) {
+#[inline(always)]
+fn make_planes(line: &[u8; STRIDE], out: &mut [[u8; N]; 6]) {
     let [hue, sat, val, lum, cr, cb] = out;
     let mut delta = [0; N];
     let mut sect = [0; N];
@@ -62,12 +66,14 @@ fn make_planes(line: &[u8; STRIDE], out: &mut [[u8; N]; 6], lut: &[[i32; 2]; 256
         };
         let y = (4899 * r + 9617 * g + 1868 * b + 8192) >> 14;
         lum[i] = y as u8;
-        cr[i] = (128 + (((r - y) * 11682 + 8192) >> 14)).clamp(0, 255) as u8;
-        cb[i] = (128 + (((b - y) * 9241 + 8192) >> 14)).clamp(0, 255) as u8;
+        // With this rounded BT.601 luminance, |R-Y| <= 179 and
+        // |B-Y| <= 226. Cr spans 0..=256 and Cb spans 1..=255.
+        cr[i] = (128 + (((r - y) * 11682 + 8192) >> 14)).min(255) as u8;
+        cb[i] = (128 + (((b - y) * 9241 + 8192) >> 14)) as u8;
     }
     for i in 0..N {
-        let s = ((delta[i] as i32) * lut[val[i] as usize][0] + 2048) >> 12;
-        let h = (sect[i] * lut[delta[i] as usize][1] + 2048) >> 12;
+        let s = ((delta[i] as i32) * RECIPROCALS[val[i] as usize][0] + 2048) >> 12;
+        let h = (sect[i] * RECIPROCALS[delta[i] as usize][1] + 2048) >> 12;
         hue[i] = (h + ((h >> 31) & 180)) as u8;
         sat[i] = s as u8;
     }
@@ -75,6 +81,7 @@ fn make_planes(line: &[u8; STRIDE], out: &mut [[u8; N]; 6], lut: &[[i32; 2]; 256
 
 // Each lane sees 64 pixels spaced eight columns apart. Accumulate
 // binomial moments per lane in 32 bits, then translate to image coordinates.
+#[inline(always)]
 fn line_moments(line: &[u8; N]) -> [u64; 4] {
     let mut acc = [[0u32; 8]; 4];
     for p in line.as_chunks::<8>().0.iter().rev() {
@@ -125,17 +132,17 @@ fn moments(image: &Rgb<'_>) -> [[u64; 10]; 6] {
     })
 }
 
-fn partial(image: &Rgb<'_>, rows: std::ops::Range<usize>) -> [[u64; 10]; 6] {
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
+fn partial<'a>(image: &Rgb<'a>, rows: std::ops::Range<usize>) -> [[u64; 10]; 6] {
     // Include one adjacent row on each side of the split for Gaussian blur.
     let start = rows.start.saturating_sub(1);
     let pixels = resize_rows(image, start..(rows.end + 1).min(N));
-    let reciprocal = reciprocals();
     let mut totals = [[0; 10]; 6];
     let mut line = [0; STRIDE];
     let mut six = [[0u8; N]; 6];
     for y in rows {
         blur_row(&pixels, y - start, &mut line);
-        make_planes(&line, &mut six, &reciprocal);
+        make_planes(&line, &mut six);
         let y = y as u64;
         for (total, plane) in totals.iter_mut().zip(&six) {
             let [a, b, c, d] = line_moments(plane);
@@ -198,6 +205,23 @@ pub fn hash(image: &Rgb<'_>) -> Vec<String> {
         bytes.extend(values.into_iter().flat_map(f64::to_le_bytes));
     }
     vec![hex(&bytes)]
+}
+
+#[test]
+fn hsv_reciprocals_match_nearest_even_and_chroma_stays_in_range() {
+    assert_eq!(RECIPROCALS[0], [0, 0]);
+    for (n, &pair) in RECIPROCALS.iter().enumerate().skip(1) {
+        let expected = [255.0, 30.0].map(|v| (v * 4096.0 / n as f64).round_ties_even() as i32);
+        assert_eq!(pair, expected);
+    }
+
+    let mut line = [0; STRIDE];
+    // Red, cyan, blue, yellow attain the extrema of the chroma channels.
+    line[..12].copy_from_slice(&[255, 0, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0]);
+    let mut channels = [[0; N]; 6];
+    make_planes(&line, &mut channels);
+    assert_eq!(&channels[4][..2], &[255, 0]);
+    assert_eq!(&channels[5][2..4], &[255, 1]);
 }
 
 #[test]

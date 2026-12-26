@@ -1,11 +1,12 @@
 [package]
-name = "perceptual-color-moment"
+name = "color-moment"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
 description = "OpenCV-style color moment hashing in Rust using 42 Hu invariants."
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/3esmit/perceptual-color-moment"
+repository = "https://github.com/3esmit/rust-color-moment"
 
 [dependencies]
-perceptual-core = { git = "https://github.com/3esmit/perceptual-core.git", rev = "995938f8dbbf4dccb1b945a9b8704f1573a644f1" }
+perceptual-core = { git = "https://github.com/3esmit/perceptual-core.git", branch = "release/0.1", version = "0.1.1" }
+multiversion = "=0.8.1"
