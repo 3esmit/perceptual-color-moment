@@ -9,75 +9,88 @@ type Tap = ([usize; 4], [f32; 4]);
 
 // INTER_CUBIC samples pixel centers with a = -0.75 and replicated edges.
 // The small-image fallback uses 11-bit fixed-point coefficients.
-fn taps(len: usize, fixed: bool) -> Vec<Tap> {
-    (0..N)
-        .map(|i| {
-            let center = (i as f32 + 0.5) * len as f32 / N as f32 - 0.5;
-            let base = center.floor();
-            let indices = std::array::from_fn(|j| {
-                (base as isize + j as isize - 1).clamp(0, len as isize - 1) as usize
-            });
-            let x = center - base;
-            let weights = if fixed {
-                // Preserve the original polynomial evaluation order near a rounding boundary.
-                let t = 1.0 + x;
-                let inner = |t: f32| (1.25 * t - 2.25) * t * t + 1.0;
-                let a = ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0;
-                let b = inner(x);
-                let c = inner(1.0 - x);
-                [a, b, c, 1.0 - a - b - c].map(|v| (v * 2048.0).round_ties_even() / 2048.0)
-            } else {
-                let x = f64::from(x);
-                let inner = |t: f64| (1.25 * t - 2.25) * t * t + 1.0;
-                let outer = |t: f64| -0.75 * t * (1.0 - t) * (1.0 - t);
-                [outer(x), inner(x), inner(1.0 - x), outer(1.0 - x)].map(|v| v as f32)
-            };
-            (indices, weights)
-        })
-        .collect()
+fn taps(len: usize, fixed: bool) -> impl Iterator<Item = Tap> {
+    (0..N).map(move |i| {
+        let center = (i as f32 + 0.5) * len as f32 / N as f32 - 0.5;
+        let base = center.floor();
+        let indices = std::array::from_fn(|j| {
+            (base as isize + j as isize - 1).clamp(0, len as isize - 1) as usize
+        });
+        let x = center - base;
+        let weights = if fixed {
+            // Preserve the original polynomial evaluation order near a rounding boundary.
+            let t = 1.0 + x;
+            let inner = |t: f32| (1.25 * t - 2.25) * t * t + 1.0;
+            let a = ((-0.75 * t + 3.75) * t - 6.0) * t + 3.0;
+            let b = inner(x);
+            let c = inner(1.0 - x);
+            [a, b, c, 1.0 - a - b - c].map(|v| (v * 2048.0).round_ties_even() / 2048.0)
+        } else {
+            let x = f64::from(x);
+            let inner = |t: f64| (1.25 * t - 2.25) * t * t + 1.0;
+            let outer = |t: f64| -0.75 * t * (1.0 - t) * (1.0 - t);
+            [outer(x), inner(x), inner(1.0 - x), outer(1.0 - x)].map(|v| v as f32)
+        };
+        (indices, weights)
+    })
 }
 
-// A run of consecutive sample centers lets the compiler load each tap as
-// one contiguous vector. Keep the two independent fused products in the
-// same order as the general four-tap kernel.
-#[inline(always)]
-fn consecutive<const WIDTH: usize>(src: &[u8], taps: &[[f32; 4]], dst: &mut [f32]) {
-    let src = &src[..WIDTH + 9];
-    let dst = &mut dst[..WIDTH];
-    let taps = &taps[..WIDTH];
-    for i in 0..WIDTH {
-        let [wa, wb, wc, wd] = taps[i];
-        dst[i] = wb.mul_add(src[i + 3] as f32, wc * src[i + 6] as f32)
-            + wa.mul_add(src[i] as f32, wd * src[i + 9] as f32);
+// Expand each tap weight to the three RGB lanes once per image strip.
+// Streaming each of the four products separately allows SIMD across
+// channels and pixels without changing the order of fused operations.
+type Coefficients = [[f32; STRIDE]; 4];
+
+fn coefficients(xs: &[Tap], coeffs: &mut Coefficients) {
+    for (j, weights) in coeffs.iter_mut().enumerate() {
+        for (pixel, tap) in weights.chunks_exact_mut(3).zip(xs) {
+            pixel.fill(tap.1[j]);
+        }
     }
 }
 
-// At a 5:8 or 10:8 ratio, weights and offsets repeat every eight output
-// pixels. Leave the first and last block to the replicated-edge kernel.
-#[inline(never)]
-fn repeated<const STEP: usize>(src: &[u8], xs: &[Tap], row: &mut [f32; STRIDE]) {
-    let taps: [_; 24] = std::array::from_fn(|i| xs[i / 3 + 8].1);
-    for block in 1..N / 8 - 1 {
-        let start = (STEP * block - 2) * 3;
-        let src = &src[start..start + (STEP + 4) * 3];
-        let dst = &mut row[block * 24..][..24];
-        if STEP == 10 {
-            // Input centers 0, 1, 2, 3, 5, 6, 7, 8 relative to the block.
-            consecutive::<12>(&src[3..], &taps, dst);
-            consecutive::<12>(&src[18..], &taps[12..], &mut dst[12..]);
+// Interior neighborhoods always contain four consecutive source pixels.
+// Clamp only the starting offset for the provisional border values. The
+// scalar border pass overwrites them with replicated taps. Widths below
+// four use the fixed-point path and never enter packed_row.
+fn offsets(xs: &[Tap], width: usize) -> [u16; N] {
+    let last = width.saturating_sub(4);
+    std::array::from_fn(|i| xs[i].0[0].min(last) as u16)
+}
+
+#[inline(always)]
+fn packed_row(src: &[[u8; 3]], offsets: &[u16; N], coeffs: &Coefficients, row: &mut [f32; STRIDE]) {
+    let mut buf = [[[0u8; 3]; N]; 4];
+    let [a, b, c, d] = &mut buf;
+    // When four output pixels use consecutive source neighborhoods,
+    // copy four RGB triplets per tap instead of handling them separately.
+    for (block, indices) in offsets.as_chunks::<4>().0.iter().enumerate() {
+        let first = block * 4;
+        let x = indices[0];
+        if *indices == [x, x + 1, x + 2, x + 3] {
+            let patch = src[x as usize..].first_chunk::<7>().unwrap();
+            a[first..first + 4].copy_from_slice(&patch[..4]);
+            b[first..first + 4].copy_from_slice(&patch[1..5]);
+            c[first..first + 4].copy_from_slice(&patch[2..6]);
+            d[first..first + 4].copy_from_slice(&patch[3..]);
         } else {
-            // Input centers -1, 0, 1, 1, 2, 2, 3, 4.
-            consecutive::<9>(src, &taps, dst);
-            consecutive::<6>(&src[6..], &taps[9..], &mut dst[9..]);
-            consecutive::<9>(&src[9..], &taps[15..], &mut dst[15..]);
+            for (k, &x) in indices.iter().enumerate() {
+                let i = first + k;
+                [a[i], b[i], c[i], d[i]] = *src[x as usize..].first_chunk::<4>().unwrap();
+            }
         }
+    }
+    let [a, b, c, d] = buf.each_ref().map(|v| v.as_flattened());
+    let [wa, wb, wc, wd] = coeffs;
+    for i in 0..STRIDE {
+        row[i] = wb[i].mul_add(b[i] as f32, wc[i] * c[i] as f32)
+            + wa[i].mul_add(a[i] as f32, wd[i] * d[i] as f32);
     }
 }
 
 // Every center is exactly halfway between samples at 2:1. The four
 // coefficients are [-3, 19, 19, -3] / 32. All products and sums are exact
 // in f32 and their numerators fit in i16, even at full contrast.
-#[inline(never)]
+#[inline(always)]
 fn half(src: &[u8], row: &mut [f32; STRIDE]) {
     let src = src.first_chunk::<{ STRIDE * 2 }>().unwrap();
     let mut values = [0i16; STRIDE * 2];
@@ -106,12 +119,14 @@ pub(super) fn resize(image: &Rgb<'_>) -> Vec<u8> {
     resize_rows(image, 0..N)
 }
 
-pub(super) fn resize_rows(image: &Rgb<'_>, range: Range<usize>) -> Vec<u8> {
+#[multiversion::multiversion(targets("x86_64+avx2+fma"))]
+pub(super) fn resize_rows<'a>(image: &Rgb<'a>, range: Range<usize>) -> Vec<u8> {
     if image.width == N && image.height == N {
         return image.pixels[range.start * STRIDE..range.end * STRIDE].to_vec();
     }
     let fixed = image.width < 4 || image.height < 4;
-    let xs = taps(image.width, fixed);
+    let xs: Vec<_> = taps(image.width, fixed).collect();
+    let offsets = offsets(&xs, image.width);
     // The replicated taps form contiguous runs on either side.
     let mut left = 0;
     while left < N && edge(xs[left].0) {
@@ -122,15 +137,19 @@ pub(super) fn resize_rows(image: &Rgb<'_>, range: Range<usize>) -> Vec<u8> {
         right -= 1;
     }
     let rgb = image.pixels.as_chunks::<3>().0;
-    // Each output row uses at most four consecutive input rows. Keep them
-    // in a ring so overlapping neighborhoods reuse the horizontal sums.
-    let mut rows = vec![[0.0f32; STRIDE]; 4];
-    let mut outer_rows = vec![[0.0f32; STRIDE]; 4];
+    // One scratch buffer holds two rings of four horizontally filtered
+    // rows and four streams of RGB weights. Generate vertical taps as
+    // needed so the weights take the place of the old vertical tap table.
+    let mut scratch = vec![0.0f32; 12 * STRIDE];
+    let (rows, rest) = scratch.as_chunks_mut::<STRIDE>().0.split_at_mut(4);
+    let (outer_rows, weights) = rest.split_at_mut(4);
+    let coeffs = weights.first_chunk_mut::<4>().unwrap();
+    coefficients(&xs, coeffs);
     let mut cached = [(usize::MAX, false); 4];
     let mut pixels = vec![0; range.len() * STRIDE];
     for (dst, (ys, weights)) in pixels
         .chunks_exact_mut(STRIDE)
-        .zip(taps(image.height, fixed).into_iter().skip(range.start))
+        .zip(taps(image.height, fixed).skip(range.start))
     {
         let y_edge = edge(ys);
         for y in ys {
@@ -140,8 +159,8 @@ pub(super) fn resize_rows(image: &Rgb<'_>, range: Range<usize>) -> Vec<u8> {
             }
             let start = y * image.width;
             let src = &rgb[start..start + image.width];
-            let fast = !y_edge && !fixed && matches!(image.width, 320 | 512 | 640 | 1024);
-            if fast {
+            let interior = !y_edge && !fixed;
+            if interior {
                 let p = src.as_flattened();
                 match image.width {
                     512 => {
@@ -149,9 +168,8 @@ pub(super) fn resize_rows(image: &Rgb<'_>, range: Range<usize>) -> Vec<u8> {
                             *v = byte as f32;
                         }
                     }
-                    320 => repeated::<5>(p, &xs, &mut rows[slot]),
-                    640 => repeated::<10>(p, &xs, &mut rows[slot]),
-                    _ => half(p, &mut rows[slot]),
+                    1024 => half(p, &mut rows[slot]),
+                    _ => packed_row(src, &offsets, coeffs, &mut rows[slot]),
                 }
             }
             let mut scalar = |r: Range<usize>| {
@@ -176,24 +194,11 @@ pub(super) fn resize_rows(image: &Rgb<'_>, range: Range<usize>) -> Vec<u8> {
                     }
                 }
             };
-            if fast {
-                scalar(0..8);
-                scalar(N - 8..N);
-            } else if y_edge || fixed {
-                scalar(0..N);
-            } else {
+            if interior {
                 scalar(0..left);
                 scalar(right..N);
-                for (dst, &([x, ..], [wa, wb, wc, wd])) in rows[slot][left * 3..right * 3]
-                    .chunks_exact_mut(3)
-                    .zip(&xs[left..right])
-                {
-                    let src = &src.as_flattened()[x * 3..][..12];
-                    for i in 0..3 {
-                        dst[i] = wb.mul_add(src[i + 3] as f32, wc * src[i + 6] as f32)
-                            + wa.mul_add(src[i] as f32, wd * src[i + 9] as f32);
-                    }
-                }
+            } else {
+                scalar(0..N);
             }
             cached[slot] = (y, y_edge);
         }
@@ -235,6 +240,36 @@ pub(super) fn round_byte(value: f32) -> u8 {
     (value + OFFSET)
         .to_bits()
         .clamp(OFFSET.to_bits(), OFFSET.to_bits() + 255) as u8
+}
+
+#[test]
+fn packed_columns_match_scalar_interpolation_for_every_width() {
+    // Check both the grouped copies and the individually sampled columns.
+    let pixels: Vec<[u8; 3]> = (0..=1023)
+        .map(|i| [i as u8, (i * 17 + 1) as u8, (i * i + 13) as u8])
+        .collect();
+    for width in 4..=1024 {
+        let xs: Vec<_> = taps(width, false).collect();
+        let mut weights = [[0.0; STRIDE]; 4];
+        coefficients(&xs, &mut weights);
+        let mut row = [0.0; STRIDE];
+        packed_row(&pixels[..width], &offsets(&xs, width), &weights, &mut row);
+        for (x, &(indices, [wa, wb, wc, wd])) in xs.iter().enumerate() {
+            if edge(indices) {
+                continue;
+            }
+            let [a, b, c, d] = indices.map(|col| pixels[col]);
+            for i in 0..3 {
+                let expected = wb.mul_add(b[i] as f32, wc * c[i] as f32)
+                    + wa.mul_add(a[i] as f32, wd * d[i] as f32);
+                assert_eq!(
+                    row[x * 3 + i].to_bits(),
+                    expected.to_bits(),
+                    "width {width}, column {x}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
