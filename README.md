@@ -4,7 +4,13 @@ Version 0.1.0
 
 OpenCV-style color moment hashing in Rust using 42 Hu invariants.
 
-[**Benchmark results**](#performance) · **2.36× to 4.15× speedup** over the reference across 5 inputs. Rust used **57.68% to 75.89% less time** per call. All 5 outputs matched OpenCV 5.1.0. OpenCV 4.14.0 produced different values on all five inputs.
+| Reference | Median time saved | Speedup range | Rust faster | Exact matches |
+| --- | ---: | ---: | ---: | ---: |
+| OpenCV 5.1.0 IPP AVX2 | **71.37%** | 2.36×–4.15× | 5/5 | 5/5 |
+
+OpenCV 4.14.0 produced different values on all five inputs. Use the OpenCV 5.1.0 profile when comparing stored signatures.
+
+Each case counts equally in the median. [See per-input timings and resource use](#performance).
 
 ## Usage
 
@@ -42,7 +48,7 @@ On hosts with at least two available CPUs, the upper and lower halves run in par
 
 ## Performance
 
-Times are medians per call. **Time vs. reference** shows the percentage of time saved or added. **Speedup** is reference time divided by Rust time. Values above 1× favor Rust.
+Times are medians per call. Time saved is the difference between the reference and Rust times divided by the reference time. Speedup is the reference time divided by the Rust time. Values above 1× favor Rust.
 
 ### `hash` vs. OpenCV 5.1.0 IPP AVX2
 
