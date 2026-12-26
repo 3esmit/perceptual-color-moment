@@ -1,28 +1,32 @@
-# perceptual-color-moment
+# color-moment
+
+Version 0.1.0
 
 OpenCV-style color moment hashing in Rust using 42 Hu invariants.
+
+[**Benchmark results**](#performance) · **2.36× to 4.15× speedup** over the reference across 5 inputs. Rust used **57.68% to 75.89% less time** per call. All 5 outputs matched OpenCV 5.1.0. OpenCV 4.14.0 produced different values on all five inputs.
 
 ## Usage
 
 Add the library to a Rust project with Cargo.
 
 ```sh
-cargo add --git https://github.com/3esmit/perceptual-color-moment.git perceptual-color-moment
+cargo add --git https://github.com/3esmit/rust-color-moment.git --branch codex/hash-compatibility-benchmarks color-moment
 ```
 
 ```rust
-use perceptual_color_moment::Rgb;
+use color_moment::Rgb;
 
 let rgb = vec![127; 64 * 64 * 3];
 let image = Rgb { width: 64, height: 64, pixels: &rgb };
-let signature = perceptual_color_moment::hash(&image).unwrap();
+let signature = color_moment::hash(&image).unwrap();
 assert_eq!(signature.len(), 1);
 assert_eq!(signature[0].len(), 672);
 ```
 
 Pass one decoded `Rgb` image with each dimension between 1 and 1024 pixels. Supply exactly `width * height * 3` bytes of packed RGB8 in row-major order, with orientation already applied.
 
-The `Vec<String>` contains one 672-digit hexadecimal string. Decode each signature to 336 bytes before calling `perceptual_color_moment::distance(&a, &b)`. This function reads 42 little-endian `f64` values per signature and returns 10,000 times their Euclidean distance. Smaller distances indicate closer matches.
+The `Vec<String>` contains one 672-digit hexadecimal string. Decode each signature to 336 bytes before calling `color_moment::distance(&a, &b)`. This function reads 42 little-endian `f64` values per signature and returns 10,000 times their Euclidean distance. Smaller distances indicate closer matches.
 
 The library resizes the image to 512 × 512 with cubic interpolation, applies a Gaussian blur and computes seven Hu invariants per channel. The channel order is H, S, V, Y, Cr, Cb. A channel whose pixels sum to zero contributes seven zeros.
 
@@ -36,33 +40,32 @@ For a positive channel sum `m`, Rust computes the normalization factors `m^-2` a
 
 On hosts with at least two available CPUs, the upper and lower halves run in parallel. A one-row overlap preserves the blur across the boundary. The two halves exchange only integer sums, then perform the same floating-point normalization as the serial path.
 
-## Implementation notes
+## Performance
 
-The inner loop groups pixels eight columns apart and accumulates integer moments in parallel lanes. It converts those sums to image coordinates before normalization. Keeping the two rounded forms of the mixed moment separate matters for nearly symmetric images.
+Times are medians per call. **Time vs. reference** shows the percentage of time saved or added. **Speedup** is reference time divided by Rust time. Values above 1× favor Rust.
 
-### Lossless index storage
+### `hash` vs. OpenCV 5.1.0 IPP AVX2
 
-An index can store each 672-digit hexadecimal value as 336 bytes, halving the payload. Keep the original byte order and restore leading zeros when formatting the string. Round-trip checks recovered every tested value. This is an optional storage format. The public API and hashing cost are unchanged.
+| Input | Time vs. reference | Speedup | Rust (µs) | Reference (µs) |
+| --- | ---: | ---: | ---: | ---: |
+| 64×64 noise | **71.37% less** | 3.49× | 1,757.464 | 6,138.666 |
+| 512×512 noise | **75.14% less** | 4.02× | 1,108.543 | 4,459.54 |
+| 512×512 pattern | **75.89% less** | 4.15× | 1,134.15 | 4,703.349 |
+| 640×480 noise | **65.03% less** | 2.86× | 2,122.768 | 6,070.539 |
+| 1024×1024 noise | **57.68% less** | 2.36× | 2,486.334 | 5,874.454 |
 
-## Performance and resource use
+<details>
+<summary>hash — latency, throughput, CPU, memory, allocations and I/O</summary>
 
-The v7 run checked all 5 cases below against freshly executed references and the v6 outputs. The v6 column gives the earlier Rust median for the same input. The two runs were independent, so changes between releases also reflect machine load.
+Each row uses 51 warm Rust calls and 21 reference calls. CPU is mean process time per call. Peak RSS includes the input, libraries and runtime. PSS counts a proportional share of resident pages. VM includes virtual reservations.
 
-Tests used Rust 1.90.0 in release mode on Linux x86-64 with an Intel Xeon Platinum 8370C. Each process ran on one logical CPU. Different cases could run concurrently. Times are per call. Noise uses NumPy 2.3.5 with a fresh default_rng(51979) for each RGB size. The pattern combines gradients, XOR and products of pixel coordinates. RGB to BGR conversion occurs before the OpenCV timer. Rust returns hexadecimal strings. The reference timing excludes conversion to hexadecimal.
-
-CPU is mean process time per call. Peak RSS includes the input, libraries and runtime. PSS counts a proportional share of resident pages. VM includes virtual reservations. Rust used one thread.
-
-### `hash` and OpenCV 5.1.0 IPP AVX2
-
-All 5 outputs matched. Rust had a lower median in 5 of 5 cases. Each row uses 51 warm Rust calls and 21 reference calls. A ratio above 1 favors Rust.
-
-| Input | v6 µs | v7 µs | v7 p95 µs | Ref µs | Ref p95 µs | Ref / Rust | Calls/s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64×64 noise | 1478.3 | 1757.5 | 2296.8 | 6138.7 | 7970.0 | 3.493× | 569.0 |
-| 512×512 noise | 925.8 | 1108.5 | 1624.5 | 4459.5 | 6238.1 | 4.023× | 902.1 |
-| 512×512 pattern | 930.5 | 1134.2 | 1922.5 | 4703.3 | 5540.4 | 4.147× | 881.7 |
-| 640×480 noise | 1977.3 | 2122.8 | 4034.3 | 6070.5 | 9156.7 | 2.860× | 471.1 |
-| 1024×1024 noise | 1975.0 | 2486.3 | 4119.8 | 5874.5 | 7161.9 | 2.363× | 402.2 |
+| Input | Rust p95 µs | Ref p95 µs | Rust calls/s |
+| --- | ---: | ---: | ---: |
+| 64×64 noise | 2296.8 | 7970.0 | 569.0 |
+| 512×512 noise | 1624.5 | 6238.1 | 902.1 |
+| 512×512 pattern | 1922.5 | 5540.4 | 881.7 |
+| 640×480 noise | 4034.3 | 9156.7 | 471.1 |
+| 1024×1024 noise | 4119.8 | 7161.9 | 402.2 |
 
 | Input | CPU µs | Ref CPU µs | Peak RSS MiB | Ref RSS MiB | End PSS MiB | Peak VM MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -71,9 +74,6 @@ All 5 outputs matched. Rust had a lower median in 5 of 5 cases. Each row uses 51
 | 512×512 pattern | 1528.2 | 4712.2 | 3.64 | 45.84 | 2.94 | 8.97 |
 | 640×480 noise | 2109.9 | 6019.5 | 3.93 | 46.99 | 3.23 | 9.06 |
 | 1024×1024 noise | 2149.4 | 6120.6 | 6.05 | 51.16 | 5.35 | 12.06 |
-
-<details>
-<summary>Rust allocations, throughput and operating system counters</summary>
 
 Each heap column is in bytes. The allocation counts separate new allocations and reallocations. Growth sums requests plus positive resize increments. Output is live heap held by the returned value.
 
@@ -137,11 +137,23 @@ Each row uses 21 warm calls. Match compares the complete output against the sele
 <details>
 <summary>Measurement method</summary>
 
-The Rust timer covers the public call on in-memory input after five warm-ups. It excludes startup, input loading, result checks and destruction. First call reports one cold measurement. A separate CPU batch includes result destruction. Calls/s is the reciprocal of the median. The p95 column uses nearest rank.
+Tests used Rust 1.90.0 in release mode on Linux x86-64 with an Intel Xeon Platinum 8370C. Each process used one logical CPU. Different inputs could run concurrently.
 
-A separate Rust executable records live heap bytes above the pre-call baseline. The input, stack space and allocator overhead are excluded. All 11 warm allocation checks agreed. Exact agreement applies to the cases and reference versions shown.
+Noise uses NumPy 2.3.5 with a fresh default_rng(51979) for each RGB size. The pattern combines gradients, XOR and products of pixel coordinates. RGB to BGR conversion occurs before the OpenCV timer. Rust returns hexadecimal strings. The reference timing excludes conversion to hexadecimal.
+
+The Rust timer covers the public call on in-memory input after five warm-ups. It excludes startup, input loading, result checks and destruction. The CPU batch includes result destruction. Calls/s is the reciprocal of the median. The p95 column uses nearest rank.
+
+A separate Rust executable measures live heap bytes above the pre-call baseline. Input, stack space and allocator overhead are excluded. All 11 warm allocation checks agreed. Exact agreement applies to the inputs and reference profiles shown.
 
 </details>
+
+## Implementation notes
+
+The inner loop groups pixels eight columns apart and accumulates integer moments in parallel lanes. It converts those sums to image coordinates before normalization. Keeping the two rounded forms of the mixed moment separate matters for nearly symmetric images.
+
+### Lossless index storage
+
+An index can store each 672-digit hexadecimal value as 336 bytes, halving the payload. Keep the original byte order and restore leading zeros when formatting the string.
 
 ## Development
 
@@ -149,8 +161,8 @@ Use Rust 1.90 or later.
 
 ```sh
 cargo fmt --check
-cargo test --locked --all-features
-cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 ### Optional table verification
@@ -170,4 +182,4 @@ The script checks the OpenCV and IPP versions and compares the table byte for by
 
 ## Origin and license
 
-Original Rust implementation at revision `cf2593cf24a7f5633393ce2afda87690086749eb`. See [AGPL-3.0-or-later](https://github.com/3esmit/perceptual-color-moment/blob/main/LICENSE).
+This Rust implementation is licensed under [AGPL-3.0-or-later](https://github.com/3esmit/rust-color-moment/blob/main/LICENSE).
