@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
 description = "OpenCV-style color moment hashing in Rust using 42 Hu invariants."
+keywords = ["color-moments", "hu-moments", "opencv", "image-hashing", "image-similarity"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/3esmit/rust-color-moment"
 
